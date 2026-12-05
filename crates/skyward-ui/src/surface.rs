@@ -1071,9 +1071,14 @@ pub mod kms {
             // power key. Waking it through LP's ON transition sends the
             // panel's resume commands; a full power cycle on every fold
             // intermittently leaves the MIX Fold 2's panels dark.
-            self.rest()?;
-            let mut next = if let Some(parked) = self.parked.take() {
+            if let Some(parked) = &self.parked {
                 anyhow::ensure!(parked.connector == wanted && parked.rotation == rotation, "the cached panel does not match {wanted}");
+            }
+            if let Err(error) = self.rest() {
+                // A failed outgoing panel must not prevent a rescue switch.
+                eprintln!("could not rest the previous panel: {error:#}");
+            }
+            let mut next = if let Some(parked) = self.parked.take() {
                 parked
             } else {
                 Box::new(Self::on_card(self.card.clone(), Some(wanted), rotation).context("switch the panel")?)

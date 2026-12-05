@@ -242,6 +242,7 @@ impl App {
                 self.state.screen_off = k;
                 self.refresh();
             }
+            Action::PanelMode(mode) => return vec![Effect::PanelMode(mode)],
             Action::TimeZone(k) => {
                 self.state.time_zone = k;
                 self.refresh();

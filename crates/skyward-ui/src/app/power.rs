@@ -8,6 +8,11 @@ use super::*;
 const POWER_SETTLE_MS: u64 = 2000;
 
 impl App {
+    pub fn wake_for_panel_switch(&mut self, now: u64) {
+        self.dismiss_charging(now);
+        self.wake(now);
+    }
+
     /// Work that must finish before the phone can leave. Check the jobs
     /// themselves: a merge or a download can outlive its original page.
     fn reboot_shortcut_blocked(&self) -> bool {

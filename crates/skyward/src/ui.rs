@@ -38,7 +38,7 @@ use skyward_systems::Who;
 use skyward_ui::app::{
     App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
     FileRow, FileTask, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keys, MountFailure, Part, PartKind, PartStop, Place,
-    RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
+    PanelMode, RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
     INSTALL_UNFINISHED, USB_DRIVE,
 };
 use skyward_ui::settings::Keeper;
@@ -1127,7 +1127,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
         let now = monotonic_ms();
         pages.fold_told(now)?;
         pages.finish_fold(now, false)?;
-        pages.show(now)?;
+        pages.show_fold_frame(now)?;
         skyward_sys::kmsg("fold display: first recovery frame presented")?;
     }
     pages.begin()?;
@@ -1139,6 +1139,15 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
     loop {
         pages.turn(&sleeper, &uevents)?;
     }
+}
+
+const PANEL_CONFIRM_MS: u64 = 10_000;
+
+struct PanelTrial {
+    mode: PanelMode,
+    previous_folded: bool,
+    deadline: Option<u64>,
+    vibrate: bool,
 }
 
 /// The pages, and all the loop that runs them holds from one turn to the
@@ -1163,6 +1172,10 @@ struct Pages<'a> {
     inputs: Inputs,
     fold: Option<fold::Monitor>,
     fold_fade: fold::PanelFade,
+    sensor_folded: Option<bool>,
+    previous_screen: Option<bool>,
+    panel_trial: Option<PanelTrial>,
+    volume_chord: fold::VolumeChord,
     unfolded: bool,
     started: Instant,
     /// Whether the wait for a touch panel to come up is over.
@@ -1329,6 +1342,8 @@ impl<'a> Pages<'a> {
         let locale = request.locale.as_deref().or(info.locale.as_deref());
         let named = locale.map(Lang::for_locale).transpose()?;
         app.take_settings(kept.settings(), named);
+        app.state.panel_modes_available = cfg.fold.is_some();
+        let mode = app.state.panel_mode;
         let keeper = Keeper::new(&kept);
         skyward_sys::kmsg(&format!(
             "the pages speak {:?}, {}, and the locale named is {}",
@@ -1422,32 +1437,56 @@ impl<'a> Pages<'a> {
             // The client has been discovering the sensor throughout the
             // preparation above. Wait only for its first event, with the
             // boot logo still visible, and retain that event for the pages.
-            if let Some(monitor) = &fold_monitor { wait(&[monitor.fd()], 2500)?; }
+            if mode == PanelMode::Auto && let Some(monitor) = &fold_monitor {
+                wait(&[monitor.fd()], 2500)?;
+            }
             skyward_sys::kmsg("fold display: first-frame resources ready; taking over the boot display")?;
         }
         // Select the first panel before parking either one. In particular,
         // an unfolded boot must not rest the inner touch controller and
         // immediately send it a resume while its suspend is still queued.
-        let mut unfolded = false;
+        let mut sensor_folded = None;
         if let Some(monitor) = &fold_monitor {
             for state in monitor.events() {
                 match state {
-                    Ok(folded) => unfolded = !folded,
+                    Ok(folded) => sensor_folded = Some(folded),
                     Err(error) => skyward_sys::kmsg(&format!("fold sensor: {error}"))?,
                 }
             }
         }
-        let mut surface = match surface {
-            Some(surface) => surface,
-            None => KmsSurface::open_panel("/dev/dri/card0", cfg.display.connector.as_deref(), cfg.display.rotation)?,
+        let mut unfolded = !mode.folded().or(sensor_folded).unwrap_or(true);
+        let mut surface = match (surface, &cfg.fold) {
+            (Some(surface), _) => surface,
+            (None, Some(fold)) => {
+                let open = |inner: bool| -> Result<KmsSurface> {
+                    let display = if inner { &fold.display } else { &cfg.display };
+                    let mut backlight = Backlight::open(display)?;
+                    let surface = KmsSurface::open_panel("/dev/dri/card0", display.connector.as_deref(), display.rotation)?;
+                    let configured = (display.width, display.height);
+                    ensure!(surface.size() == configured, "configured upright display {configured:?} differs from {:?}", surface.size());
+                    backlight.show(None)?;
+                    Ok(surface)
+                };
+                if mode == PanelMode::Auto {
+                    // Keep the tested startup order when both panels work.
+                    let staged = (|| -> Result<KmsSurface> {
+                        let mut surface = open(false)?;
+                        Backlight::open(&fold.display)?.show(None)?;
+                        let inner = fold.display.connector.as_deref().context("the inner panel has a connector")?;
+                        surface.prepare_panel(inner, fold.display.rotation, unfolded)?;
+                        Ok(surface)
+                    })();
+                    if let Ok(surface) = staged {
+                        surface
+                    } else {
+                        Self::open_available_panel(&mut unfolded, open)?
+                    }
+                } else {
+                    Self::open_available_panel(&mut unfolded, open)?
+                }
+            }
+            (None, None) => unreachable!("the single panel was already opened"),
         };
-        ensure!(surface.size() == (w, h), "configured upright display {w}x{h} differs from {:?}", surface.size());
-        if let Some(fold) = &cfg.fold {
-            Backlight::open(&cfg.display)?.show(None)?;
-            Backlight::open(&fold.display)?.show(None)?;
-            surface.prepare_panel(fold.display.connector.as_deref().context("a foldable panel has a connector")?, fold.display.rotation, unfolded)?;
-            skyward_sys::kmsg("fold display: the inactive panel's boot splash is cleared and its display rests")?;
-        }
         let (display, touch) = if unfolded {
             let fold = cfg.fold.as_ref().context("an unfolded state without a foldable display")?;
             (&fold.display, &fold.touch)
@@ -1486,6 +1525,10 @@ impl<'a> Pages<'a> {
             inputs,
             fold: fold_monitor,
             fold_fade: fold::PanelFade::default(),
+            sensor_folded,
+            previous_screen: None,
+            panel_trial: None,
+            volume_chord: fold::VolumeChord::default(),
             unfolded,
             started,
             touch_known: false,
@@ -1543,6 +1586,17 @@ impl<'a> Pages<'a> {
     /// Start the work the request in misc asks for, take up what an earlier
     /// start left under way, and bring the port and the WLAN to where the
     /// pages start from.
+    fn open_available_panel(unfolded: &mut bool, open: impl Fn(bool) -> Result<KmsSurface>) -> Result<KmsSurface> {
+        match open(*unfolded) {
+            Ok(surface) => Ok(surface),
+            Err(error) => {
+                skyward_sys::kmsg(&format!("initial display unavailable, trying the other panel: {error:#}"))?;
+                *unfolded = !*unfolded;
+                open(*unfolded).with_context(|| format!("both panels failed; first error: {error:#}"))
+            }
+        }
+    }
+
     fn begin(&mut self) -> Result<()> {
         let cfg = self.cfg;
         match &self.request.work {
@@ -1691,7 +1745,7 @@ impl<'a> Pages<'a> {
         }
         self.finish_fold(monotonic_ms(), true)?;
         let now = monotonic_ms();
-        let (lit, shown) = self.show(now)?;
+        let (lit, shown) = self.show_fold_frame(now)?;
         self.wait(sleeper, uevents, now, lit, shown)?;
         let now = monotonic_ms();
         for slept in sleeper.slept() {
@@ -1763,21 +1817,95 @@ impl<'a> Pages<'a> {
     }
 
     fn fold_told(&mut self, now: u64) -> Result<()> {
+        if self.cfg.fold.is_none() {
+            return Ok(());
+        }
+        let mut sensor_changed = false;
         let events = self.fold.as_ref().map(fold::Monitor::events).unwrap_or_default();
-        let mut wanted = None;
         for state in events {
             match state {
-                Ok(folded) => wanted = Some(folded),
+                Ok(folded) => {
+                    sensor_changed |= self.sensor_folded != Some(folded);
+                    self.sensor_folded = Some(folded);
+                }
                 Err(error) => {
                     skyward_sys::kmsg(&format!("fold sensor: {error}"))?;
                     self.fold = None;
                 }
             }
         }
-        if let Some(folded) = wanted
-            && self.fold_fade.request(!self.unfolded, folded, now)
-        {
+        if let Ok(Some(mode)) = fold::take_panel_request(Path::new(fold::PANEL_MODE_PATH)) {
+            if self.panel_trial.is_none() {
+                skyward_sys::kmsg(&format!("display mode: {mode:?} requested over ADB"))?;
+                return self.try_panel_mode(mode, false, now);
+            }
+            skyward_sys::kmsg("display mode: ignoring ADB request while a confirmation is pending")?;
+        }
+        if let Some(trial) = &self.panel_trial {
+            if let Some(deadline) = trial.deadline {
+                if now >= deadline {
+                    self.keep_panel_mode(false, now)?;
+                } else {
+                    self.app.set_panel_confirmation(Some((deadline - now).div_ceil(1000)));
+                }
+            }
+        } else if sensor_changed && self.app.state.panel_mode == PanelMode::Auto {
+            self.request_panel(self.sensor_folded.unwrap_or(!self.unfolded), false, now);
+        }
+        Ok(())
+    }
+
+    fn request_panel(&mut self, folded: bool, wake: bool, now: u64) {
+        if wake {
+            self.app.wake_for_panel_switch(now);
+        }
+        if self.fold_fade.request(!self.unfolded, folded, now) {
             self.app.cancel_touch();
+        }
+    }
+
+    fn try_panel_mode(&mut self, mode: PanelMode, vibrate: bool, now: u64) -> Result<()> {
+        if self.cfg.fold.is_none() || self.panel_trial.is_some() {
+            return Ok(());
+        }
+        let folded = mode.folded().or(self.sensor_folded).unwrap_or(!self.unfolded);
+        if mode == self.app.state.panel_mode && folded == !self.unfolded {
+            return Ok(());
+        }
+        self.panel_trial = Some(PanelTrial { mode, previous_folded: !self.unfolded, deadline: None, vibrate });
+        self.request_panel(folded, true, now);
+        if folded == !self.unfolded {
+            self.confirm_panel_mode(now)?;
+        }
+        Ok(())
+    }
+
+    fn confirm_panel_mode(&mut self, now: u64) -> Result<()> {
+        if let Some(trial) = &mut self.panel_trial {
+            trial.deadline = Some(now + PANEL_CONFIRM_MS);
+            let vibrate = trial.vibrate;
+            self.app.set_panel_confirmation(Some(PANEL_CONFIRM_MS / 1000));
+            if vibrate && self.app.state.vibrate {
+                self.click()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn keep_panel_mode(&mut self, keep: bool, now: u64) -> Result<()> {
+        let Some(trial) = self.panel_trial.take() else { return Ok(()) };
+        self.app.set_panel_confirmation(None);
+        if keep && trial.deadline.is_some_and(|deadline| now < deadline) {
+            self.app.state.panel_mode = trial.mode;
+            self.app.refresh();
+            // If the hinge moved during the confirmation, apply its latest state now.
+            if trial.mode == PanelMode::Auto && let Some(folded) = self.sensor_folded {
+                self.request_panel(folded, false, now);
+            }
+            skyward_sys::kmsg(&format!("display mode: {:?} confirmed", trial.mode))?;
+        } else {
+            self.request_panel(trial.previous_folded, true, now);
+            skyward_sys::kmsg("display mode: reverted")?;
         }
         Ok(())
     }
@@ -1790,9 +1918,15 @@ impl<'a> Pages<'a> {
         };
         self.fold_fade = fold::PanelFade::Steady;
         match self.select_panel(folded, now) {
-            Ok(()) if light_next => self.fold_fade = fold::PanelFade::FirstFrame,
-            Ok(()) => (),
+            Ok(()) => {
+                if light_next {
+                    self.fold_fade = fold::PanelFade::FirstFrame;
+                }
+                self.previous_screen = Some(!folded);
+            }
             Err(error) => {
+                self.panel_trial = None;
+                self.app.set_panel_confirmation(None);
                 skyward_sys::kmsg(&format!("fold sensor: panel switch failed: {error:#}"))?;
                 self.app.report(&format!("{error:#}"), now);
                 self.app.redraw();
@@ -1810,16 +1944,19 @@ impl<'a> Pages<'a> {
         backlight.show(None)?;
         // An OLED can still show its last frame at the lowest level. Park
         // it with black so the old page cannot flash the next time it wakes.
-        if self.surface.is_on() && !self.blanked {
-            self.black_frame()?;
+        if self.surface.is_on() && !self.blanked && let Err(error) = self.black_frame() {
+            skyward_sys::kmsg(&format!("could not clear the old panel: {error:#}"))?;
         }
-        self.backlight.show(None)?;
+        if let Err(error) = self.backlight.show(None) {
+            skyward_sys::kmsg(&format!("could not dim the old panel: {error:#}"))?;
+        }
         self.surface.switch_panel(connector, display.rotation)?;
         let (w, h) = self.surface.size();
+        let screen = Canvas::new(w, h);
         inputs.resize(w, h);
         self.inputs = inputs;
         self.backlight = backlight;
-        self.screen = Canvas::new(w, h);
+        self.screen = screen;
         self.app.resize_panel(w, h, display.density as f32 / 160.0, !folded && self.cfg.device.codename == "zizhan", now);
         self.app.set_screen_corners(display.corner_radius as f32);
         self.info.panel = Some((w, h));
@@ -1889,6 +2026,36 @@ impl<'a> Pages<'a> {
     /// Put the page on the panel where it changed, and light the panel,
     /// rest it or turn it off as the page asks. Gives whether the panel is
     /// lit, and whether a frame was shown.
+    fn show_fold_frame(&mut self, now: u64) -> Result<(bool, bool)> {
+        let mut shown = self.show(now);
+        if shown.is_err() && self.fold_fade.leaving() {
+            // A damaged outgoing panel can fail to complete its fade.
+            self.finish_fold(now, false)?;
+            shown = self.show(monotonic_ms());
+        }
+        let Some(previous) = self.previous_screen.take() else { return shown };
+        match shown {
+            Ok((true, shown)) => {
+                self.confirm_panel_mode(monotonic_ms())?;
+                Ok((true, shown))
+            }
+            Ok(result) => {
+                // A fold while asleep still needs its first-frame check on wake.
+                self.previous_screen = Some(previous);
+                Ok(result)
+            }
+            Err(error) => {
+                self.panel_trial = None;
+                self.app.set_panel_confirmation(None);
+                self.fold_fade = fold::PanelFade::Steady;
+                self.select_panel(previous, now).with_context(|| format!("restore the previous panel after {error:#}"))?;
+                skyward_sys::kmsg(&format!("restored the previous panel after its replacement failed: {error:#}"))?;
+                self.app.report(&format!("{error:#}"), now);
+                self.show(now)
+            }
+        }
+    }
+
     fn show(&mut self, now: u64) -> Result<(bool, bool)> {
         let panel = self.app.panel(now);
         let (w, h) = self.surface.size();
@@ -1980,8 +2147,15 @@ impl<'a> Pages<'a> {
         let until_due = self.app.deadline(now).map(|d| d.saturating_sub(now) as i32);
         // A resting panel turns off once its rest is over.
         let rest_left = self.rested_at.map(|at| REST.saturating_sub(at.elapsed()).as_millis() as i32);
-        let timeout = if ahead { 0 } else { until_due.into_iter().chain(rest_left).chain(fold_step).min().map_or(1000, |t| t.clamp(floor, 1000)) };
-        sleeper.allow(self.may_sleep()?);
+        let volume_due = self.volume_chord.deadline().map(|at| at.saturating_sub(now) as i32);
+        let confirm_due = self.panel_trial.as_ref().and_then(|trial| trial.deadline).map(|at| {
+            let left = at.saturating_sub(now);
+            if left == 0 { 0 } else { ((left - 1) % 1000 + 1) as i32 }
+        });
+        let timeout = if ahead { 0 } else {
+            until_due.into_iter().chain(rest_left).chain(fold_step).chain(volume_due).chain(confirm_due).min().map_or(1000, |t| t.clamp(floor, 1000))
+        };
+        sleeper.allow(volume_due.is_none() && confirm_due.is_none() && self.may_sleep()?);
         let mut fds = vec![self.inputs.fd(), uevents.fd(), sleeper.fd()];
         if let Some(fold) = &self.fold {
             fds.push(fold.fd());
@@ -2690,10 +2864,22 @@ impl Pages<'_> {
                 }
                 Incoming::Input(Event::Touch(..)) if self.fold_fade.leaving() => Vec::new(),
                 Incoming::Input(Event::Touch(t, at)) => self.app.touch(t, &self.fonts, at),
+                Incoming::Input(Event::Key(k, down)) if self.cfg.fold.is_some() && self.volume_chord.event(k, down, now) => {
+                    self.app.cancel_volume_input();
+                    Vec::new()
+                }
                 Incoming::Input(Event::Key(k, true)) => self.app.key(k, now),
                 Incoming::Input(Event::Key(k, false)) => self.app.key_up(k, now),
             };
             self.run_effects(effects, now)?;
+        }
+        if self.volume_chord.fired(now) {
+            if self.panel_trial.is_some() {
+                self.keep_panel_mode(false, now)?;
+            } else {
+                let mode = if self.unfolded { PanelMode::Cover } else { PanelMode::Inner };
+                self.try_panel_mode(mode, true, now)?;
+            }
         }
         Ok(())
     }
@@ -2712,6 +2898,8 @@ impl Pages<'_> {
     fn effect(&mut self, fx: Effect, now: u64) -> Result<Vec<Effect>> {
         let cfg = self.cfg;
         match fx {
+            Effect::PanelMode(mode) => self.try_panel_mode(mode, false, now)?,
+            Effect::KeepPanelMode(keep) => self.keep_panel_mode(keep, now)?,
             // Leaving is the user's answer to whatever the request
             // still kept in misc asked.
             Effect::Reboot(target) => {

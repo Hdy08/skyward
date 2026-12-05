@@ -102,6 +102,7 @@ pub enum Screen {
     Specs,
     /// How long the screen stays on with nothing touched.
     ScreenOff,
+    PanelMode,
     /// Finding a feature or partition by name, typed on the screen's own
     /// keyboard.
     Search,
@@ -266,6 +267,7 @@ pub enum Action {
     Dismiss,
     /// Keep the screen on for this choice in [`SCREEN_OFF`].
     ScreenOff(usize),
+    PanelMode(PanelMode),
     /// Keep the time zone at this place in [`TIME_ZONES`].
     TimeZone(usize),
     /// Speak this language.
@@ -416,6 +418,8 @@ pub enum Shot {
 /// Work the runtime carries out on the UI's behalf.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    PanelMode(PanelMode),
+    KeepPanelMode(bool),
     Reboot(Target),
     /// A short tap of the vibration motor.
     Haptic,
@@ -1192,6 +1196,9 @@ pub struct App {
     /// first half of each blink from then on, so it is whole again at each
     /// edit and on each page it comes up on.
     blink: Option<(Screen, u64, u64)>,
+    panel_confirmation: Option<u64>,
+    panel_choice_touch: Option<bool>,
+    panel_keep_key: bool,
     /// Edits typed into any text field so far.
     edits: u64,
     /// Whether the frame last composed showed the cursor.
@@ -1283,6 +1290,9 @@ impl App {
             charge_art: None,
             charge_canvas: None,
             blink: None,
+            panel_confirmation: None,
+            panel_choice_touch: None,
+            panel_keep_key: false,
             edits: 0,
             caret_shown: false,
             morph: None,

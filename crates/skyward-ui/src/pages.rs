@@ -1,6 +1,6 @@
 use crate::app::{
     Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keyboard, Keys, Pick, Place, Rows, Screen,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keyboard, Keys, PanelMode, Pick, Place, Rows, Screen,
     SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe, ADDABLE,
     BACKUP_PARTS, DATA_ERASED, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, SCREEN_OFF, TARGETS, TIME_ZONES, USB_DRIVE_UNREADABLE,
     USB_DRIVE_WANTED, WIPES, installs, starting,
@@ -74,6 +74,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::About => about(cx),
         Screen::Specs => specs(cx),
         Screen::ScreenOff => screen_off(cx),
+        Screen::PanelMode => panel_mode(cx),
         Screen::Search => search(cx),
         Screen::Backup => backup(cx),
         Screen::Restore => restore(cx),
@@ -375,6 +376,8 @@ fn update_value(cx: &Ctx) -> &'static str {
 }
 
 /// Preferences, opening with the stock「显示与亮度」theme previews.
+const PANEL_MODE: Text = ["屏幕显示", "螢幕顯示", "Screen display"];
+
 pub fn settings(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
@@ -390,7 +393,14 @@ pub fn settings(cx: &Ctx) -> Frame {
     if let Some(r) = slider.below {
         out.push(Hit { rect: r, action: Action::Open(Screen::ScreenOff) });
     }
-    y = widgets::section(&mut c, t, f, slider.bottom, l.pick(["振动", "震動", "Vibration"]));
+    y = slider.bottom;
+    if s.panel_modes_available {
+        let row = Row::new(l.pick(PANEL_MODE)).trail(Trail::Value(s.panel_mode.title(l)));
+        let display = widgets::list(&mut c, t, f, y + t.m.dp(12.0), &[row]);
+        out.extend(hits(&display.rows, &[Action::Open(Screen::PanelMode)]));
+        y = display.bottom;
+    }
+    y = widgets::section(&mut c, t, f, y, l.pick(["振动", "震動", "Vibration"]));
     let below = Row::new(l.pick(["触摸振动", "觸控震動", "Touch vibration"])).trail(Trail::Switch(s.vibrate));
     let vibration = widgets::slider_card(&mut c, t, f, y, Caption::Vibrate, l.pick(["振动强度", "震動強度", "Vibration intensity"]), s.vibration, Some(below));
     out.push(Hit { rect: vibration.track, action: Action::Slider(Slider::Vibration) });
@@ -429,6 +439,21 @@ pub fn settings(cx: &Ctx) -> Frame {
     let about = widgets::list(&mut c, t, f, y, &rows);
     out.extend(hits(&about.rows, &opens));
     Frame::new(t, fit(c, t, about.bottom), out, l.pick(SETTINGS), top)
+}
+
+fn panel_mode(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let rows = PanelMode::ALL.map(|mode| Row::new(mode.title(l)).trail(Trail::Check(s.panel_mode == mode)));
+    let options = widgets::list(&mut c, t, f, top, &rows);
+    let note = l.pick([
+        "同时按住音量上键和下键 0.5 秒，可强制切换到另一块屏幕。",
+        "同時按住音量上鍵和下鍵 0.5 秒，即可強制切換到另一塊螢幕。",
+        "Hold both volume buttons for 0.5 seconds to switch to the other screen.",
+    ]);
+    let bottom = widgets::footnote(&mut c, t, f, options.bottom, note);
+    Frame::new(t, fit(c, t, bottom), hits(&options.rows, &PanelMode::ALL.map(Action::PanelMode)), l.pick(PANEL_MODE), top)
 }
 
 /// What the settings page says beside its Skyward update entry: an update

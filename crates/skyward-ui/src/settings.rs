@@ -5,7 +5,7 @@
 //! a time zone, a part or a place by its name, so a later version that lists
 //! them otherwise reads them the same.
 
-use crate::app::{Place, State, SCREEN_OFF, TIME_ZONES};
+use crate::app::{PanelMode, Place, State, SCREEN_OFF, TIME_ZONES};
 use crate::Lang;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ pub struct Settings {
     /// How long the screen stays on with nothing touched, in seconds; 0
     /// keeps it on.
     pub screen_off: u64,
+    #[serde(skip_serializing_if = "is_automatic")]
+    pub panel_mode: PanelMode,
     /// The time zone, by its name in the tz database.
     pub time_zone: String,
     pub vibrate: bool,
@@ -88,6 +90,10 @@ pub struct Logs {
     pub to: String,
 }
 
+fn is_automatic(mode: &PanelMode) -> bool {
+    *mode == PanelMode::Auto
+}
+
 impl Default for Settings {
     /// The settings a recovery starts with.
     fn default() -> Self {
@@ -122,6 +128,7 @@ impl Settings {
             dark: state.dark,
             brightness: state.brightness,
             screen_off: SCREEN_OFF[state.screen_off].map_or(0, |ms| ms / 1000),
+            panel_mode: state.panel_mode,
             time_zone: TIME_ZONES[state.time_zone].2.to_string(),
             vibrate: state.vibrate,
             vibration: state.vibration,
@@ -170,6 +177,7 @@ impl Settings {
             state.language_chosen = true;
         }
         state.dark = self.dark;
+        state.panel_mode = self.panel_mode;
         if (0.0..=1.0).contains(&self.brightness) {
             state.brightness = self.brightness;
         }
@@ -315,6 +323,7 @@ mod tests {
             dark: true,
             brightness: 0.7,
             screen_off: 6,
+            panel_mode: PanelMode::Cover,
             time_zone: 7,
             vibrate: false,
             vibration: 0.4,

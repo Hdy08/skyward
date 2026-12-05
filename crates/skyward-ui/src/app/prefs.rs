@@ -3,6 +3,36 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelMode {
+    #[default]
+    Auto,
+    Inner,
+    Cover,
+}
+
+impl PanelMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Inner, Self::Cover];
+
+    pub fn folded(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::Inner => Some(false),
+            Self::Cover => Some(true),
+        }
+    }
+
+    pub fn title(self, lang: Lang) -> &'static str {
+        lang.pick(match self {
+            Self::Auto => ["自动选择", "自動選擇", "Automatic"],
+            Self::Inner => ["强制内屏", "強制內螢幕", "Force inner screen"],
+            Self::Cover => ["强制外屏", "強制外螢幕", "Force cover screen"],
+        })
+    }
+}
+
+
 /// The settings' sliders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slider {
@@ -51,6 +81,69 @@ pub const TIME_ZONES: [(Text, Text, &str); 9] = [
 ];
 
 impl App {
+    pub fn set_panel_confirmation(&mut self, seconds: Option<u64>) {
+        if self.panel_confirmation == seconds {
+            return;
+        }
+        if self.panel_confirmation.is_none() || seconds.is_none() {
+            self.cancel_touch();
+            self.drop_button();
+            self.panel_choice_touch = None;
+            self.panel_keep_key = false;
+        }
+        self.panel_confirmation = seconds;
+        self.redraw();
+    }
+
+    fn panel_dialog_rects(&self) -> (Rect, [Rect; 2]) {
+        let theme = self.theme();
+        let dp = |value| theme.m.dp(value);
+        let pane = self.pane_at().unwrap_or(0) as f32;
+        let width = (self.w as f32 - dp(32.0)).min(dp(340.0));
+        let body = Rect::new(pane + (self.w as f32 - width) / 2.0, (self.h as f32 - dp(168.0)) / 2.0, width, dp(168.0));
+        let button_width = (width - dp(44.0)) / 2.0;
+        let y = body.y + dp(106.0);
+        (body, [Rect::new(body.x + dp(16.0), y, button_width, dp(46.0)), Rect::new(body.x + dp(28.0) + button_width, y, button_width, dp(46.0))])
+    }
+
+    pub(super) fn paint_panel_confirmation(&self, out: &mut Canvas, fonts: &Fonts) {
+        let Some(seconds) = self.panel_confirmation else { return };
+        let theme = self.theme();
+        let lang = self.state.lang;
+        let dp = |value| theme.m.dp(value);
+        let (body, buttons) = self.panel_dialog_rects();
+        let cx = body.x + body.w / 2.0;
+        out.dim(0.55);
+        out.fill_round_rect(body.x, body.y, body.w, body.h, dp(24.0), theme.pal.card);
+        let title = lang.pick(["是否保留显示设置？", "是否保留顯示設定？", "Keep display settings?"]);
+        out.text_center(&fonts.heading, title, cx, body.y + dp(36.0), dp(20.0), theme.pal.text);
+        let countdown = match lang {
+            Lang::Hans => format!("{seconds} 秒后自动恢复"),
+            Lang::Hant => format!("{seconds} 秒後自動恢復"),
+            _ => format!("Reverting in {seconds} seconds"),
+        };
+        out.text_center(&fonts.heading, &countdown, cx, body.y + dp(74.0), dp(15.0), theme.pal.subtitle);
+        for (index, (rect, label)) in buttons.into_iter().zip([lang.pick(["恢复", "恢復", "Revert"]), lang.pick(["保留", "保留", "Keep"])]).enumerate() {
+            let (cx, cy) = rect.centre();
+            let ink = if index == 0 { theme.pal.text } else { Rgba::rgb(255, 255, 255) };
+            let fill = if index == 0 { theme.pal.track } else { theme.pal.accent };
+            out.fill_round_rect(rect.x, rect.y, rect.w, rect.h, dp(23.0), fill);
+            out.text_center(&fonts.heading, label, cx, cy, dp(16.0), ink);
+        }
+    }
+
+    pub(super) fn take_panel_dialog_touch(&mut self, event: Touch) -> Vec<Effect> {
+        let (_, buttons) = self.panel_dialog_rects();
+        match event {
+            Touch::Down(x, y) => self.panel_choice_touch = buttons.iter().position(|rect| rect.contains(x, y)).map(|index| index == 1),
+            Touch::Move(x, y) => {
+                self.panel_choice_touch = self.panel_choice_touch.filter(|&keep| buttons[usize::from(keep)].contains(x, y));
+            }
+            Touch::Up => return self.panel_choice_touch.take().map(Effect::KeepPanelMode).into_iter().collect(),
+        }
+        Vec::new()
+    }
+
     pub(super) fn set_slider(&mut self, t: &Theme, which: Slider, track: Rect, x: f32) {
         self.set_level(t, which, track, (x - track.x) / track.w);
     }
@@ -85,6 +178,23 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::testing::*;
+
+    #[test]
+    fn panel_confirmation_takes_input_even_in_the_right_pane() {
+        let f = fonts();
+        let mut app = App::new(Screen::PanelMode, W, H, PPD);
+        app.resize_panel(W * 2, H, PPD, true, 0);
+        app.set_panel_confirmation(Some(10));
+        let [revert, keep] = app.panel_dialog_rects().1;
+        assert!(revert.x > 0.0);
+        let (x, y) = keep.centre();
+        assert!(app.touch(Touch::Down(x, y), &f, 500).is_empty());
+        app.set_panel_confirmation(Some(9));
+        assert_eq!(app.touch(Touch::Up, &f, 1200), [Effect::KeepPanelMode(true)]);
+        assert!(app.key_up(Key::Power, 1250).is_empty());
+        app.key(Key::Power, 1300);
+        assert_eq!(app.key_up(Key::Power, 1350), [Effect::KeepPanelMode(true)]);
+    }
 
     #[test]
     fn the_file_transfer_switch_has_the_runtime_follow_it() {

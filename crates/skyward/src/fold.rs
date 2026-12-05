@@ -6,10 +6,11 @@ use anyhow::{ensure, Context, Result};
 use skyward_block::mount;
 use skyward_config::Fold;
 use skyward_sys::worker;
+use skyward_ui::app::{Key, PanelMode};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::RawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -162,5 +163,113 @@ impl Drop for Monitor {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+pub(crate) const PANEL_MODE_PATH: &str = "/skyward/run/panel-mode";
+
+/// Consume the ADB request before starting its confirmation, so restarting
+/// the UI during a preview cannot apply the same request again.
+pub(crate) fn take_panel_request(path: &Path) -> io::Result<Option<PanelMode>> {
+    let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut value = String::new();
+    file.take(17).read_to_string(&mut value)?;
+    if value.len() > 16 {
+        return Ok(None);
+    }
+    let mode = match value.trim() {
+        "auto" => PanelMode::Auto,
+        "inner" => PanelMode::Inner,
+        "cover" => PanelMode::Cover,
+        // An open file may still be empty while the shell writes to it.
+        _ => return Ok(None),
+    };
+    fs::remove_file(path)?;
+    Ok(Some(mode))
+}
+
+#[derive(Default)]
+pub(crate) struct VolumeChord {
+    down: [bool; 2],
+    deadline: Option<u64>,
+    claimed: bool,
+}
+
+impl VolumeChord {
+    /// A pair claims both keys until both are released, even after firing.
+    pub(crate) fn event(&mut self, key: Key, down: bool, now: u64) -> bool {
+        let index = match key {
+            Key::VolumeUp => 0,
+            Key::VolumeDown => 1,
+            _ => return false,
+        };
+        self.down[index] = down;
+        if self.claimed {
+            if !down {
+                self.deadline = None;
+            }
+            self.claimed = self.down.iter().any(|pressed| *pressed);
+            return true;
+        }
+        if self.down == [true, true] {
+            self.claimed = true;
+            self.deadline = Some(now + 500);
+        }
+        self.claimed
+    }
+
+    pub(crate) fn deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+
+    pub(crate) fn fired(&mut self, now: u64) -> bool {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_adb_panel_request_is_consumed_once_and_an_incomplete_write_can_finish() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("panel-mode");
+        fs::write(&path, "inn")?;
+        assert_eq!(take_panel_request(&path)?, None);
+        fs::write(&path, "inner\n")?;
+        assert_eq!(take_panel_request(&path)?, Some(PanelMode::Inner));
+        assert_eq!(take_panel_request(&path)?, None);
+        fs::write(&path, "inner\n")?;
+        assert_eq!(take_panel_request(&path)?, Some(PanelMode::Inner));
+        Ok(())
+    }
+
+    #[test]
+    fn a_volume_chord_needs_half_a_second_with_both_keys_down_and_only_fires_once() {
+        let mut keys = VolumeChord::default();
+        assert!(!keys.event(Key::VolumeDown, true, 0));
+        assert!(keys.event(Key::VolumeUp, true, 100));
+        assert!(!keys.fired(599));
+        assert!(keys.event(Key::VolumeUp, false, 599));
+        assert!(!keys.fired(600));
+        assert!(keys.event(Key::VolumeDown, false, 750));
+        assert!(!keys.event(Key::VolumeUp, true, 1000));
+        assert!(keys.event(Key::VolumeDown, true, 1050));
+        assert!(!keys.fired(1549));
+        assert!(keys.fired(1550));
+        assert!(!keys.fired(2050));
     }
 }

@@ -4,6 +4,15 @@
 use super::*;
 
 impl App {
+    pub fn cancel_volume_input(&mut self) {
+        if self.chord.is_some_and(|(key, _)| matches!(key, Key::VolumeUp | Key::VolumeDown)) {
+            self.chord = None;
+        }
+        if self.button.as_ref().is_some_and(|(key, _)| matches!(key, Key::VolumeUp | Key::VolumeDown)) {
+            self.button = None;
+        }
+    }
+
     /// The outgoing panel is about to fade. Let go without acting on a
     /// pending press or confirmation, even if the fold ends up reversed.
     pub fn cancel_touch(&mut self) {
@@ -31,6 +40,10 @@ impl App {
         // system, where the power key lights it.
         if !self.display_on {
             return Vec::new();
+        }
+        if self.panel_confirmation.is_some() {
+            self.stir(now);
+            return self.take_panel_dialog_touch(ev);
         }
         // A finger on the charging screen sends it away for the page, and
         // does nothing else until it lifts.
@@ -377,6 +390,10 @@ impl App {
     /// goes down first waits [`CHORD_MS`] for the other, or until it is let
     /// go, and then does what it does alone, as pressed when it went down.
     pub fn key(&mut self, key: Key, now: u64) -> Vec<Effect> {
+        if self.panel_confirmation.is_some() {
+            self.panel_keep_key |= key == Key::Power;
+            return if key == Key::Back { vec![Effect::KeepPanelMode(false)] } else { Vec::new() };
+        }
         // Any button stops a gliding page, and brings a sliding one to rest.
         self.fling = None;
         self.end_turn();
@@ -415,7 +432,9 @@ impl App {
             return fx;
         }
         self.stir(now);
-        if matches!(key, Key::Power | Key::VolumeDown) {
+        // On a foldable, give the second volume key the same short window
+        // to claim the first before a single press moves a control.
+        if matches!(key, Key::Power | Key::VolumeDown) || (key == Key::VolumeUp && self.state.panel_modes_available) {
             self.chord = Some((key, now));
             return fx;
         }
@@ -485,6 +504,9 @@ impl App {
     /// partner in a screenshot came, the key waiting for it first does what
     /// it does alone.
     pub fn key_up(&mut self, key: Key, now: u64) -> Vec<Effect> {
+        if self.panel_confirmation.is_some() {
+            return if key == Key::Power && std::mem::take(&mut self.panel_keep_key) { vec![Effect::KeepPanelMode(true)] } else { Vec::new() };
+        }
         let mut fx = match self.chord {
             Some((first, _)) if first == key => self.let_chord_go(),
             _ => Vec::new(),

@@ -16,6 +16,8 @@ pub struct State {
     /// How long the screen stays on with nothing touched, by its place in
     /// [`SCREEN_OFF`].
     pub screen_off: usize,
+    pub panel_mode: PanelMode,
+    pub panel_modes_available: bool,
     /// The time zone the clock and the times on the pages keep, by its
     /// place in [`TIME_ZONES`].
     pub time_zone: usize,
@@ -194,6 +196,8 @@ impl Default for State {
             brightness: SLIDER_START,
             // Two minutes.
             screen_off: 3,
+            panel_mode: PanelMode::Auto,
+            panel_modes_available: false,
             time_zone: 0,
             vibrate: true,
             vibration: SLIDER_START,
